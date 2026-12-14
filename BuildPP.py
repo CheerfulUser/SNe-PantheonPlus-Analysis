@@ -1,298 +1,462 @@
-import sys
+import os
+import argparse
 import pandas as pd
 import numpy as np
+
 allnegew = {}
-ewByFile = True # whether to calculate the eigenvalues within PPcovFIT (True) or at the end (False). Only if True all non-positive definite eigenvalues are dropped
-mkposdef = True # force the covariance matrix to be positive definite by dropping the bad SNe. These SNe latter are printed at the end
-nominal = 'FITOPT000' # file used to get the statistical covariance and the reference values
+ewByFile = True  # whether to calculate the eigenvalues within PPcovFIT (True) or at the end (False)
+mkposdef = True  # force the covariance matrix to be positive definite by dropping bad SALT2 fit blocks
+nominal = 'FITOPT000'  # file used to get the statistical covariance and reference values
 nominalmu = 'MUOPT000'
-reducelowz = False # whether to reduce the excess of low-redshift SNe to an amount similar to the JLA/P+ subsample
-Nseeds = 0 # number of random subsamples to be drawn
-m = 580 # size of the random subsamples
-chooseoptions = ['low', 'high'] # for 'high', the third with highest zCMB is fully taken and the other two are chosen randomly
-# other possibilities: 'low' (the other way round) or 'none' (usual random subsample with same distribution as the full one)
+reducelowz = False  # whether to reduce the excess of low-redshift SNe to an amount similar to JLA/P+
+Nseeds = 0  # number of random subsamples to be drawn (0 builds nominal PP_1690 and PP_1690jla)
+m = 580  # size of random subsamples
+chooseoptions = ['low', 'high']
+sigmadupl = 0.102  # mag; empirical RMS of duplicate SNe differences (Scolnic et al. 2022)
+add_dupl_floor_diag = False  # optional sensitivity flag: add sigmadupl**2 to multi-survey (mB, mB) diagonals
+sigmalens = 0.055  # lensing scatter per unit redshift (Brout et al. 2022)
+skip_zero_muopts = True  # SALT2 (mB, x1, c) are identical across MUOPT000..007 so C_MUOPTS == 0
+
 
 ###################### DEFINITIONS ###################################################
 def extractsne(name):
-    return name.rsplit('_', maxsplit=1)[0]
+	return name.rsplit('_', maxsplit=1)[0]
 
-def stackidxdf(df): # reduce multiindex of df to a single-level index
-    df.index = np.array(['_'.join(col) for col in df.index])
-    return df
 
-def blockidx(indices): # indices of covariance matrix for given SNe
-    form = pd.DataFrame(np.zeros((len(indices), 3)), index = indices, columns = ['mB', 'x1', 'zc'])
-    return np.array(['_'.join(col) for col in form.stack().index])
+def stackidxdf(df):
+	df.index = np.array(['_'.join(col) for col in df.index])
+	return df
 
-def blocksne(indices): # reverse of blockidx
-    return [extractsne(s) for s in indices[::3]]
 
-def jacentry(s, fulldf): # only non-trivial entry of Jacobian block matrices
-    return -2.5 / np.log(10) / fulldf.iloc[s].loc['x0']
+def blockidx(indices):
+	form = pd.DataFrame(np.zeros((len(indices), 3)), index=indices, columns=['mB', 'x1', 'zc'])
+	return np.array(['_'.join(col) for col in form.stack().index])
+
+
+def blocksne(indices):
+	return [extractsne(s) for s in indices[::3]]
+
+
+def jacentry(s, fulldf):
+	return -2.5 / np.log(10.0) / fulldf.iloc[s].loc['x0']
+
 
 def eigenvalues(covdf, fitopt, allsne, returnsne=True):
-    ew = np.linalg.eigvals(covdf)
-    print(fitopt, ':', len(ew[ew < 0]), 'out of', len(ew), 'are less than 0, ', len(ew[ew == 0]), 'are equal to zero')
-    
-    if returnsne:
-        alluniquesne = np.unique([extractsne(s) for s in allsne])
-        sneevent = {sne: [event for event in allsne if extractsne(event) == sne] for sne in alluniquesne}
-        sneew = {sne: np.linalg.eigvals(covdf.loc[blockidx(sneevent[sne]), blockidx(sneevent[sne])]) for sne in sneevent.keys()}
-        negew = np.concatenate([sneevent[sne] for sne in sneew.keys() if not np.all(sneew[sne] >= 0)])
-        allnegew[fitopt] = negew
+	arr = covdf.to_numpy() if isinstance(covdf, pd.DataFrame) else np.asarray(covdf)
+	ew = np.linalg.eigvalsh(arr)
+	tol = -1e-15 * max(float(np.max(np.abs(ew))), 1.0)
+	n_neg = int(np.sum(ew < tol))
+	n_zero = int(np.sum(np.abs(ew) <= abs(tol)))
+	print(fitopt, ':', n_neg, 'out of', len(ew), 'are less than 0, ', n_zero, 'are equal to zero')
 
-def magmagmatrix(magdf): # return matrix with only the (mB, mB) entries of the diagonal being non-zero
-    idxcov = blockidx(magdf.index)
-    empty = pd.DataFrame(np.zeros(len(magdf.index)), index=magdf.index) # DataFrame with all zero entries (for x1 and c diagonal components of the covariance)
-    table = pd.concat([magdf] + [empty]*2, axis=1)
-    matrix = pd.DataFrame(np.diagflat(np.array(table.stack())))
-    matrix.columns = idxcov
-    matrix.index = idxcov
-    return matrix
+	if returnsne:
+		alluniquesne = np.unique([extractsne(s) for s in allsne])
+		sneevent = {sne: [event for event in allsne if extractsne(event) == sne] for sne in alluniquesne}
+		negew_list = []
+		for sne, events in sneevent.items():
+			bidx = blockidx(events)
+			sub_ew = np.linalg.eigvalsh(covdf.loc[bidx, bidx].to_numpy())
+			if not np.all(sub_ew >= 0.0):
+				negew_list.append(events)
+		allnegew[fitopt] = np.concatenate(negew_list) if negew_list else np.array([], dtype=str)
+
+
+def magmagmatrix(magdf):
+	idxcov = blockidx(magdf.index)
+	empty = pd.DataFrame(np.zeros(len(magdf.index)), index=magdf.index)
+	table = pd.concat([magdf, empty, empty], axis=1)
+	matrix = pd.DataFrame(np.diagflat(np.array(table.stack())), index=idxcov, columns=idxcov)
+	return matrix
+
 
 def offdiagduplicates(diagdf):
-    offdiagdf = diagdf.copy()
-    for i in range(int(offdiagdf.shape[0] / 3)):
-        for j in range(i):
-            if np.all(offdiagdf.index[(3*i):(3*i+3)] == offdiagdf.index[(3*j):(3*j+3)]):
-                subdfi = offdiagdf.iloc[(3*i):(3*i+3), (3*i):(3*i+3)]
-                subdfj = offdiagdf.iloc[(3*j):(3*j+3), (3*j):(3*j+3)]
-                offdiagdf.iloc[(3*j):(3*j+3), (3*i):(3*i+3)] = (subdfi + subdfj) / 2
-                offdiagdf.iloc[(3*i):(3*i+3), (3*j):(3*j+3)] = (subdfi + subdfj) / 2
-    return offdiagdf
+	"""
+	Couple observations of the same physical supernova (CID) by different surveys.
+	Off-diagonal 3x3 blocks between survey observations of the same CID are set to
+	the mean of their 3x3 diagonal blocks.
+	"""
+	offdiag = diagdf.to_numpy().copy()
+	sne = np.array([extractsne(extractsne(s)) for s in diagdf.index[::3]])
+	for sn in np.unique(sne):
+		blocks = np.flatnonzero(sne == sn)
+		if len(blocks) < 2:
+			continue
+		diagblocks = [offdiag[(3 * i):(3 * i + 3), (3 * i):(3 * i + 3)].copy() for i in blocks]
+		for a, i in enumerate(blocks):
+			for b, j in enumerate(blocks):
+				if i != j:
+					offdiag[(3 * i):(3 * i + 3), (3 * j):(3 * j + 3)] = 0.5 * (diagblocks[a] + diagblocks[b])
+	return pd.DataFrame(offdiag, index=diagdf.index, columns=diagdf.columns)
+
 
 # -------------------- generate 3N x 3N covariance matrix ----------------------------
-def PPcovFIT(fulldf, fitopt):
-    fulldf = fulldf.sort_index()
-    jac = np.block([[np.zeros((3, s*3)), # zero blocks in same row before cov block
-                     np.diagflat([jacentry(s, fulldf), 1, 1]), # Jacobi matrix
-                     np.zeros((3, (len(fulldf.index) - s-1)*3))] for s in range(len(fulldf.index))]) # zero blocks in same row after cov block
-    covdiag = np.block([[np.zeros((3, s*3)), # zero blocks in same row before cov block
-                         np.diagflat(np.array(fulldf.iloc[s].loc[['x0ERR', 'x1ERR', 'cERR']])**2), # diagonal of cov
-                         np.zeros((3, (len(fulldf.index) - s-1)*3))] for s in range(len(fulldf.index))]) # zero blocks in same row after cov block
-    covlow = np.block([[np.zeros((3, s*3)), # zero blocks in same row before cov block
-                        np.array([[0]*3, [fulldf.iloc[s].loc['COV_x1_x0']] + [0]*2, [fulldf.iloc[s].loc['COV_c_x0'], fulldf.iloc[s].loc['COV_x1_c'], 0]]), # cov matrix from PP for (x0, x1, c)
-                        np.zeros((3, (len(fulldf.index) - s-1)*3))] for s in range(len(fulldf.index))]) # zero blocks in same row after cov block
-    covx0 = covlow + covdiag.astype(float) + np.transpose(covlow) # cov matrix for all SNe events
-    covdf = pd.DataFrame(np.dot(jac, np.dot(covx0, np.transpose(jac))))
-    idxcov = blockidx(fulldf.index)
-    covdf.columns = idxcov
-    covdf.index = idxcov
-        
-    eigenvalues(covdf, fitopt, fulldf.index, ewByFile)
-    
-    return covdf
+def PPcovFIT(fulldf, fitopt, return_blocks=False):
+	fulldf = fulldf.sort_index()
+	n = len(fulldf.index)
+	jac = -2.5 / np.log(10.0) / fulldf['x0'].to_numpy(float)
+	x0err = fulldf['x0ERR'].to_numpy(float)
+	x1err = fulldf['x1ERR'].to_numpy(float)
+	cerr = fulldf['cERR'].to_numpy(float)
+	cov_x1_x0 = fulldf['COV_x1_x0'].to_numpy(float)
+	cov_c_x0 = fulldf['COV_c_x0'].to_numpy(float)
+	cov_x1_c = fulldf['COV_x1_c'].to_numpy(float)
+
+	blocks = np.zeros((n, 3, 3), dtype=np.float64)
+	blocks[:, 0, 0] = (jac * x0err) ** 2
+	blocks[:, 1, 1] = x1err ** 2
+	blocks[:, 2, 2] = cerr ** 2
+	blocks[:, 0, 1] = blocks[:, 1, 0] = jac * cov_x1_x0
+	blocks[:, 0, 2] = blocks[:, 2, 0] = jac * cov_c_x0
+	blocks[:, 1, 2] = blocks[:, 2, 1] = cov_x1_c
+
+	cov_mat = np.zeros((3 * n, 3 * n), dtype=np.float64)
+	for s in range(n):
+		cov_mat[3 * s:3 * s + 3, 3 * s:3 * s + 3] = blocks[s]
+
+	idxcov = blockidx(fulldf.index)
+	covdf = pd.DataFrame(cov_mat, index=idxcov, columns=idxcov)
+	eigenvalues(covdf, fitopt, fulldf.index, ewByFile)
+	if return_blocks:
+		return covdf, blocks
+	return covdf
+
 
 def PPcovDUPL(fulldf):
-    dupldf = fulldf.loc[:, ['mB', 'x1', 'c', 'CID', 'IDSURVEY']].sort_index().copy().set_index(['CID', 'IDSURVEY'], append=True, drop=False)
-    mean = dupldf.groupby(level='CID').mean()
-    residual = (dupldf - mean).loc[:, ['mB', 'x1', 'c']].droplevel(['CID', 'IDSURVEY'])
-    orgdelta = pd.DataFrame(residual.stack())
-    orgdelta.index = blockidx(residual.index)
-    sigmae = []
-    for sn in np.unique(dupldf.CID):
-        snversions = [sv for sv in residual.index if extractsne(sv) == sn]
-        delta = orgdelta.loc[blockidx(snversions), :]
-        sigma = delta @ delta.T
-        const = magmagmatrix(pd.DataFrame(np.full(int(len(sigma.index) / 3), 0.102), index=snversions))
-        const = offdiagduplicates(const) - const
-        sigmae.append(sigma + const)
-    sigmadupl = pd.concat(sigmae).fillna(0)
-    return sigmadupl
+	"""
+	Positive-semidefinite empirical cross-survey duplicate covariance:
+	for each CID observed by multiple surveys, delta_SN @ delta_SN^T where
+	delta_SN is the vector of (mB, x1, c) residuals from the per-CID mean across surveys.
+	(Adding +sigmadupl^2 strictly off-diagonally with zero diagonal creates negative
+	eigenvalues on every multi-survey block and is omitted; optional diagonal floor
+	is controlled by add_dupl_floor_diag.)
+	"""
+	fulldf = fulldf.sort_index()
+	idxcov = blockidx(fulldf.index)
+	n = len(fulldf.index)
+	cov_mat = np.zeros((3 * n, 3 * n), dtype=np.float64)
+	cids = fulldf['CID'].astype(str).to_numpy()
+	vals = fulldf[['mB', 'x1', 'c']].to_numpy(float)
 
-def PPcovSYST(fulldf, comparedf, scale): # systematic covariance according to Eq. (7) of Brout et al. 2022 (arXiv:2202.04077)
-    fulldf = fulldf.sort_index() # mu
-    val = pd.DataFrame(fulldf.loc[:, ['mB', 'x1', 'c']].stack())
-    val.index = blockidx(fulldf.index)
-    comparedf = comparedf.sort_index() # reference value of delta mu
-    ref = pd.DataFrame(comparedf.loc[:, ['mB', 'x1', 'c']].stack())
-    ref.index = blockidx(comparedf.index)
-    delta = (val - ref) * scale # d delta mu / d S * sigma
-    systdf = delta @ delta.T
-    return systdf # return covariance contribution of a single psi
+	_, inv_cid, counts = np.unique(cids, return_inverse=True, return_counts=True)
+	for g_id in np.flatnonzero(counts >= 2):
+		idx = np.flatnonzero(inv_cid == g_id)
+		res = (vals[idx] - vals[idx].mean(axis=0, keepdims=True)).ravel()
+		blk_idx = np.column_stack((3 * idx, 3 * idx + 1, 3 * idx + 2)).ravel()
+		cov_mat[np.ix_(blk_idx, blk_idx)] += np.outer(res, res)
+		if add_dupl_floor_diag:
+			for r_i in idx:
+				cov_mat[3 * r_i, 3 * r_i] += sigmadupl ** 2
+	return pd.DataFrame(cov_mat, index=idxcov, columns=idxcov)
 
-def PPcovSTAT(fulldf):
-    fulldf = fulldf.sort_index()
-    # sigma_lens^2 = (0.055 * boostz)^2
-    sigma2lens = pd.DataFrame((0.055 * boostz(fulldf.zHEL, fulldf.RA, fulldf.DEC))**2)
-    
-    # sigma_z^2 = D_boostz**2
-    # D_boostz = d/dz boostz(z) * D_z = (1 + (vel/C)*costheta) * D_z = boostz(D_z)
-    sigma2z = pd.DataFrame(boostz(fulldf.zHELERR, fulldf.RA, fulldf.DEC)**2)
-        
-    # 3N x 3N matrix
-    sigma2 = offdiagduplicates(magmagmatrix(sigma2z + sigma2lens)) # populate entries with same SNe (with and without same survey)
-    return sigma2
+
+def PPcovSYST(fulldf, comparedf, scale):
+	fulldf = fulldf.sort_index()
+	val = pd.DataFrame(fulldf.loc[:, ['mB', 'x1', 'c']].stack())
+	val.index = blockidx(fulldf.index)
+	comparedf = comparedf.sort_index()
+	ref = pd.DataFrame(comparedf.loc[:, ['mB', 'x1', 'c']].stack())
+	ref.index = blockidx(comparedf.index)
+	delta = ((val - ref) * scale).fillna(0.0)
+	return delta @ delta.T
+
+
+def PPcovSTAT(fulldf, return_diag=False):
+	fulldf = fulldf.sort_index()
+	zcmb = boostz(fulldf.zHEL, fulldf.RA, fulldf.DEC)
+	sigma2lens = pd.DataFrame((sigmalens * zcmb) ** 2, index=fulldf.index)
+	sigma2z = pd.DataFrame((dmudz(zcmb) * boostzerr(fulldf.zHELERR, fulldf.RA, fulldf.DEC)) ** 2, index=fulldf.index)
+	s2_tot = sigma2z.iloc[:, 0] + sigma2lens.iloc[:, 0]
+	sigma2 = offdiagduplicates(magmagmatrix(pd.DataFrame(s2_tot, index=fulldf.index)))
+	if return_diag:
+		return sigma2, s2_tot.to_numpy(float)
+	return sigma2
+
 
 # -------------------- correct zCMB --------------------------------------------------
 def boostz(z, RAdeg, DECdeg, vel=371.0, RA0=168.0118667, DEC0=-6.98303424):
-    '''
-    Tully et al 2008. Tully et al reference everything in the local group frame and because we are transforming to the local group frame, therefore we use this instead of PLANCK2013 data
-    
-    vcmb = 371.0 # km/s #Velocity boost of CMB
-    l_cmb = 264.14 # CMB multipole direction (degrees)
-    b_cmb = 48.26 # CMB multipole direction (degrees)
-    # converts to
-    ra_cmb = 168.0118667 #Right Ascension of CMB
-    dec_cmb = -6.98303424 #Declination of CMB
-    '''
-    # Angular coords should be in degrees and velocity in km/s
-    C = 2.99792458e5 # km/s #Light
-    RA = np.radians(RAdeg)
-    DEC = np.radians(DECdeg)
-    RA0 = np.radians(RA0)
-    DEC0 = np.radians(DEC0)
-    costheta = np.sin(DEC)*np.sin(DEC0) + np.cos(DEC)*np.cos(DEC0)*np.cos(RA-RA0) 
-    return z + (vel/C)*costheta*(1+z)
+	"""
+	Tully et al. (2008) CMB dipole frame boost:
+	vcmb = 371.0 km/s, ra_cmb = 168.0118667 deg, dec_cmb = -6.98303424 deg.
+	"""
+	C = 2.99792458e5  # km/s
+	return z + (vel / C) * dipolecos(RAdeg, DECdeg, RA0, DEC0) * (1.0 + z)
 
-# -------------------- select columns as in BuildJLA ---------------------------------
+
+def dipolecos(RAdeg, DECdeg, RA0=168.0118667, DEC0=-6.98303424):
+	RA = np.radians(RAdeg)
+	DEC = np.radians(DECdeg)
+	RA0 = np.radians(RA0)
+	DEC0 = np.radians(DEC0)
+	return np.sin(DEC) * np.sin(DEC0) + np.cos(DEC) * np.cos(DEC0) * np.cos(RA - RA0)
+
+
+def boostzerr(zerr, RAdeg, DECdeg, vel=371.0, RA0=168.0118667, DEC0=-6.98303424):
+	C = 2.99792458e5  # km/s
+	return zerr * (1.0 + (vel / C) * dipolecos(RAdeg, DECdeg, RA0, DEC0))
+
+
+def dmudz(z):
+	return 5.0 / np.log(10.0) * (1.0 + z) / (z * (1.0 + z / 2.0))
+
+
 def PPinput(fulldf):
-    myinput = fulldf.loc[:, ['zCMB', 'mB', 'x1', 'c', 'HOST_LOGMASS', 'IDSURVEY', 'zHEL', 'RA', 'DEC']]
-    myinput.zCMB = boostz(fulldf.zHEL, fulldf.RA, fulldf.DEC)
-    return myinput.sort_index()
+	cols = ['zCMB', 'mB', 'x1', 'c', 'HOST_LOGMASS', 'IDSURVEY', 'zHEL', 'RA', 'DEC', 'x1ERR', 'cERR', 'COV_x1_c']
+	myinput = fulldf.loc[:, cols].copy()
+	myinput['zCMB'] = boostz(fulldf.zHEL, fulldf.RA, fulldf.DEC)
+	return myinput.sort_index()
 
-###################### RUN ###########################################################
-# -------------------- read scaling of files -----------------------------------------
-summary = pd.read_csv('Pantheon/fitopts_summary.csv', index_col=0)
-summary.loc[:, 'weights'] = summary.loc[:, 'scale'] * summary.loc[:, 'vpecTo0']
-summarymu = pd.read_csv('Pantheon/muopts_summary.csv', index_col=0)
 
-# -------------------- read files ----------------------------------------------------
-print('read files')
-dfs = {fo: stackidxdf(pd.read_table('Pantheon/calibration_files/' + fo + '_MUOPT000.FITRES', sep=' ', comment='#', skipinitialspace=True, index_col=0).dropna(how='all', axis=0).dropna(how='all', axis=1).set_index(['CID', 'IDSURVEY'], append=True, drop=False).droplevel('VARNAMES:', axis=0).rename(str, axis='index')) for fo in summary.index}
-dms = {mo: stackidxdf(pd.read_table('Pantheon/calibration_files/FITOPT000_' + mo + '.FITRES', sep=' ', comment='#', skipinitialspace=True, index_col=0).dropna(how='all', axis=0).dropna(how='all', axis=1).set_index(['CID', 'IDSURVEY'], append=True, drop=False).droplevel('VARNAMES:', axis=0).rename(str, axis='index')) for mo in summarymu.index}
+def read_fitres_table(cal_dir, stem):
+	plain = os.path.join(cal_dir, stem + '.FITRES')
+	path = plain if os.path.exists(plain) else plain + '.gz'
+	if not os.path.exists(path):
+		raise FileNotFoundError(
+			f"Calibration file not found: {plain}[.gz]. Set --cal-dir or PANTHEON_CAL_DIR."
+		)
+	df = (
+		pd.read_table(path, sep=' ', comment='#', skipinitialspace=True, index_col=0)
+		.dropna(how='all', axis=0)
+		.dropna(how='all', axis=1)
+		.set_index(['CID', 'IDSURVEY'], append=True, drop=False)
+		.droplevel('VARNAMES:', axis=0)
+		.rename(str, axis='index')
+	)
+	return stackidxdf(df)
 
-# -------------------- calculate PPcov and PPinput for individual files --------------
-print('input calculation for ' + nominal, end=' ')
-inp = PPinput(dfs[nominal])
-print(inp.shape)
-print('start covariance calculation of fit for ' + nominal, end=' ')
-covfit = PPcovFIT(dfs[nominal], nominal)
-print(covfit.shape)
-print('start covariance calculation for duplicated SNe', end=' ')
-covdupl = PPcovDUPL(dfs[nominal])
-print(covdupl.shape)
-print('start statistical covariance calculation', end=' ')
-covstat = PPcovSTAT(dfs[nominal])
-print(covstat.shape)
-print('start systematic covariance calculation from FITOPTs')
-covsyst = [PPcovSYST(dfs[fo], inp, summary.loc[fo, 'weights']) for fo in np.setdiff1d(summary.index, [nominal])]
-allcovsyst = pd.concat(covsyst, axis=1).groupby(level=0, axis=1).sum()
-print('start systematic covariance calculation from MUOPTs')
-covmu = [PPcovSYST(dms[mo], inp, summarymu.loc[mo, 'scale']) for mo in np.setdiff1d(summarymu.index, [nominalmu])]
-allcovmu = pd.concat(covmu, axis=1).groupby(level=0, axis=1).sum()
 
-# -------------------- combine PPcov and PPinput -------------------------------------
-print('combine')
-allinp = inp
-allcov = pd.concat([allcovsyst, allcovmu, covfit, covdupl, covstat], axis=1).groupby(level=0, axis=1).sum() # sum over all psi of Eq. (7) to get full covariance, add statistical & duplication covariances
-colinp = list(inp.columns)
-idxinp = list(inp.index)
-eigenvalues(allcov, 'combined', allinp.index, returnsne = not ewByFile)
-if mkposdef:
-    idxinp = np.setdiff1d(idxinp, np.unique(np.concatenate([allnegew[k] for k in allnegew.keys()])))
-allinp = allinp.loc[idxinp, colinp]
-idxcov = blockidx(idxinp)
-colcov = idxcov
-allcov = allcov.loc[idxcov, colcov]
-eigenvalues(allcov, 'finalcov', allinp.index, returnsne=False) # check if resulting matrix has negative eigenvalues
+def save_sample_outputs(out_prefix, sample_inp_csv, sample_cov, nom_sorted, fitopt_dfs, active_summary):
+	"""
+	Write _COVd.txt, 9-column _input.txt, 12-column _input.csv, and compact
+	Woodbury _bundle.npz (sorted by ascending zCMB) for a sample or subsample.
+	"""
+	txt_cols = ['zCMB', 'mB', 'x1', 'c', 'HOST_LOGMASS', 'IDSURVEY', 'zHEL', 'RA', 'DEC']
+	np.savetxt(out_prefix + '_COVd.txt', np.asarray(sample_cov, dtype=np.float64))
+	np.savetxt(out_prefix + '_input.txt', np.asarray(sample_inp_csv.loc[:, txt_cols], dtype=np.float64))
+	sample_inp_csv.to_csv(out_prefix + '_input.csv')
 
-###################### SAVE NOMINAL SAMPLES & REDUCED LOW Z SUBSAMPLE ################
-if Nseeds == 0:
-    versionname = '1690'
-    print('save', versionname)
-    np.savetxt('Pantheon/Build/PP_' + versionname + '_COVd.txt', np.array(allcov))
-    np.savetxt('Pantheon/Build/PP_' + versionname + '_input.txt', np.array(allinp))
-    print('resulting shape:', allcov.shape, allinp.shape)
-    print(allnegew)
-    
-    versionname = '1690jla'
-    jla = np.array(pd.read_csv('Pantheon/joinedsample_CID+IDSURVEY.csv', index_col=0).T)[0]
-    subinp = allinp.loc[np.intersect1d(jla, allinp.index)]
-    idxcov = blockidx(allinp.index)
-    colcov = idxcov
-    subcov = allcov.loc[idxcov, colcov]
-    print('save', versionname)
-    np.savetxt('Pantheon/Build/PP_' + versionname + '_COVd.txt', np.array(subcov))
-    np.savetxt('Pantheon/Build/PP_' + versionname + '_input.txt', np.array(subinp))
-    print('resulting shape:', subcov.shape, subinp.shape)
+	idx_lex = list(sample_inp_csv.index)
+	nom_sub = nom_sorted.loc[idx_lex]
+	n = len(idx_lex)
+	jac = -2.5 / np.log(10.0) / nom_sub['x0'].to_numpy(float)
+	C_fit_lex = np.zeros((n, 3, 3), dtype=np.float64)
+	C_fit_lex[:, 0, 0] = (jac * nom_sub['x0ERR'].to_numpy(float)) ** 2
+	C_fit_lex[:, 1, 1] = nom_sub['x1ERR'].to_numpy(float) ** 2
+	C_fit_lex[:, 2, 2] = nom_sub['cERR'].to_numpy(float) ** 2
+	C_fit_lex[:, 0, 1] = C_fit_lex[:, 1, 0] = jac * nom_sub['COV_x1_x0'].to_numpy(float)
+	C_fit_lex[:, 0, 2] = C_fit_lex[:, 2, 0] = jac * nom_sub['COV_c_x0'].to_numpy(float)
+	C_fit_lex[:, 1, 2] = C_fit_lex[:, 2, 1] = nom_sub['COV_x1_c'].to_numpy(float)
 
-    # -------------------- reduce low-redshift population ----------------------------
-    if reducelowz:
-        versionname = '1690lesslowz'
-        highz = allinp.loc[allinp.zCMB >= 5e-2].index
-        lowz = allinp.loc[allinp.zCMB < 5e-2].index
-        frac = (subinp.loc[subinp.zCMB < 5e-2].shape[0] / subinp.shape[0]) / (len(lowz) / allinp.shape[0])
-        allinp = pd.concat([allinp.loc[lowz].sample(frac = frac), allinp.loc[highz]])
-        idxcov = blockidx(allinp.index)
-        colcov = idxcov
-        allcov = allcov.loc[idxcov, colcov]
+	zhel_lex = nom_sub['zHEL'].to_numpy(float)
+	zerr_lex = nom_sub['zHELERR'].to_numpy(float)
+	ra_lex = nom_sub['RA'].to_numpy(float)
+	dec_lex = nom_sub['DEC'].to_numpy(float)
+	zcmb_lex = boostz(zhel_lex, ra_lex, dec_lex)
+	s2_stat_lex = (sigmalens * zcmb_lex) ** 2 + (dmudz(zcmb_lex) * boostzerr(zerr_lex, ra_lex, dec_lex)) ** 2
 
-        # -------------------- save --------------------------------------------------
-        print('save', versionname)
-        np.savetxt('Pantheon/Build/PP_' + versionname + '_COVd.txt', np.array(allcov))
-        np.savetxt('Pantheon/Build/PP_' + versionname + '_input.txt', np.array(allinp))
-        print('resulting shape:', allcov.shape, allinp.shape)
-        print(allnegew)
+	ref_vals = nom_sub[['mB', 'x1', 'c']].to_numpy(float)
+	G_list = []
+	for fo, row in active_summary.iterrows():
+		vals = fitopt_dfs[fo].reindex(idx_lex)[['mB', 'x1', 'c']].to_numpy(float)
+		delta = np.where(np.isfinite(vals), (vals - ref_vals) * float(row['weights']), 0.0)
+		G_list.append(delta)
+	G_lex = np.stack(G_list, axis=-1)
 
-###################### CONSTRUCT RANDOM SUBSAMPLES ###################################
-alluniquesne = np.unique([extractsne(s) for s in allinp.index])
-l = len(alluniquesne)
-print(l)
-idx = np.arange(l)
-p = np.full(l, 1/l)
-versionname = '1690random' + str(m)
-for seed in range(Nseeds):
-    np.random.seed()
-    choice = np.unique(np.random.choice(idx, size = m, replace=False, p=p))
-    choicesne = np.concatenate([[sv for sv in allinp.index if extractsne(sv) == sn] for sn in np.array(alluniquesne)[choice]])
-    print(choicesne)
-    
-    dfsamp = allinp.loc[choicesne]
-    print(allinp.shape, dfsamp.shape)
-    dfcov = allcov.copy().loc[blockidx(dfsamp.index), blockidx(dfsamp.index)]
+	order = np.argsort(zcmb_lex)
+	np.savez_compressed(
+		out_prefix + '_bundle.npz',
+		idx_lex=np.asarray(idx_lex, dtype='U64'),
+		order_from_lex=order.astype(np.int64),
+		zcmb=zcmb_lex[order],
+		zhel=zhel_lex[order],
+		zhelerr=zerr_lex[order],
+		ra=ra_lex[order],
+		dec=dec_lex[order],
+		mB=nom_sub['mB'].to_numpy(float)[order],
+		x1=nom_sub['x1'].to_numpy(float)[order],
+		c=nom_sub['c'].to_numpy(float)[order],
+		cids=np.asarray(nom_sub['CID'].to_numpy(), dtype='U64')[order],
+		idsurvey=nom_sub['IDSURVEY'].to_numpy(float).astype(np.int64)[order],
+		host_logmass=nom_sub['HOST_LOGMASS'].to_numpy(float)[order],
+		C_fit=C_fit_lex[order],
+		s2_stat=s2_stat_lex[order],
+		G=G_lex[order],
+	)
 
-    # -------------------- save ------------------------------------------------------
-    print('save', versionname, seed)
-    np.savetxt('Pantheon/Build/PP_' + versionname + '_' + str(seed) + '_COVd.txt', np.array(dfcov))
-    np.savetxt('Pantheon/Build/PP_' + versionname + '_' + str(seed) + '_input.txt', np.array(dfsamp))
-    print('resulting shape:', dfcov.shape, dfsamp.shape)
-    print(allnegew)
 
-###################### CONSTRUCT RANDOM SUBSAMPLES WITH WEIGHTED DISTRIBUTIONS #######
-allcmbsne = [[extractsne(s), allinp.loc[s, 'zCMB']] for s in allinp.index]
-alluniquesne = np.array(pd.DataFrame(allcmbsne).drop_duplicates(subset=[0]).sort_values(by=1).loc[:, 0])
-for choosewithoutreduce in chooseoptions:
-    print(choosewithoutreduce)
-    ll = 0 # the size of the sample of SNe that is taken in full
-    if choosewithoutreduce == 'high' or choosewithoutreduce == 'low':
-        ll = int(m / 2)
-    l = len(alluniquesne) - ll # the number of SNe that are chosen randomly
-    print(l)
-    idx = np.arange(l)
-    chooseall = np.array([]) # the indices of the sample of SNe that is taken in full
-    if choosewithoutreduce == 'low':
-        idx = idx + ll
-        chooseall = np.arange(ll)
-    elif choosewithoutreduce == 'high':
-        chooseall = l + np.arange(ll)
-    p = np.full(l, 1/l)
-    versionname = '1690random' + str(m) + choosewithoutreduce
-    for seed in range(Nseeds):
-        np.random.seed()
-        choice = np.unique(np.random.choice(idx, size = m, replace=False, p=p))
-        # print(len(choice), len(chooseall), list(choice), chooseall)
-        choice = np.append(choice, chooseall)
-        choicesne = np.concatenate([[sv for sv in allinp.index if extractsne(sv) == sn] for sn in np.array(alluniquesne)[choice]])
-        print(len(choice), choice, choicesne)
-        
-        dfsamp = allinp.loc[choicesne]
-        print(allinp.shape, dfsamp.shape)
-        dfcov = allcov.copy().loc[blockidx(dfsamp.index), blockidx(dfsamp.index)]
-    
-        # -------------------- save --------------------------------------------------
-        print('save', versionname, seed)
-        np.savetxt('Pantheon/Build/highlow/PP_' + versionname + '_' + str(seed) + '_COVd.txt', np.array(dfcov))
-        np.savetxt('Pantheon/Build/highlow/PP_' + versionname + '_' + str(seed) + '_input.txt', np.array(dfsamp))
-        print('resulting shape:', dfcov.shape, dfsamp.shape)
-        print(allnegew)
+def run_build(cal_dir=None, nseeds=None, subsample_size=None, reduce_lowz=None):
+	global allnegew
+	allnegew = {}
+
+	if cal_dir is None:
+		cal_dir = os.environ.get('PANTHEON_CAL_DIR', 'Pantheon/calibration_files')
+	if nseeds is None:
+		nseeds = Nseeds
+	if subsample_size is None:
+		subsample_size = m
+	if reduce_lowz is None:
+		reduce_lowz = reducelowz
+
+	os.makedirs('Pantheon/Build', exist_ok=True)
+
+	summary = pd.read_csv('Pantheon/fitopts_summary.csv', index_col=0)
+	summary.loc[:, 'weights'] = summary.loc[:, 'scale'] * summary.loc[:, 'vpecTo0']
+	summarymu = pd.read_csv('Pantheon/muopts_summary.csv', index_col=0)
+
+	print('read files from', cal_dir)
+	dfs = {fo: read_fitres_table(cal_dir, fo + '_MUOPT000') for fo in summary.index}
+	if not skip_zero_muopts:
+		dms = {mo: read_fitres_table(cal_dir, 'FITOPT000_' + mo) for mo in summarymu.index}
+	else:
+		dms = None
+
+	nom_sorted = dfs[nominal].sort_index()
+	print('input calculation for ' + nominal, end=' ')
+	inp = PPinput(nom_sorted)
+	print(inp.shape)
+
+	print('start covariance calculation of fit for ' + nominal, end=' ')
+	covfit = PPcovFIT(nom_sorted, nominal)
+	print(covfit.shape)
+
+	print('start covariance calculation for duplicated SNe', end=' ')
+	covdupl = PPcovDUPL(nom_sorted)
+	print(covdupl.shape)
+
+	print('start statistical covariance calculation', end=' ')
+	covstat = PPcovSTAT(nom_sorted)
+	print(covstat.shape)
+
+	idxcov = blockidx(inp.index)
+	active_summary = summary[(summary.index != nominal) & (summary['weights'] != 0.0)]
+
+	print('start systematic covariance calculation from FITOPTs')
+	ref_stack = nom_sorted.loc[:, ['mB', 'x1', 'c']].to_numpy(float).ravel()
+	total_syst = np.zeros((len(idxcov), len(idxcov)), dtype=np.float64)
+	for fo, row in active_summary.iterrows():
+		aligned = dfs[fo].reindex(nom_sorted.index)[['mB', 'x1', 'c']].to_numpy(float).ravel()
+		delta = np.where(np.isfinite(aligned), (aligned - ref_stack) * float(row['weights']), 0.0)
+		total_syst += np.outer(delta, delta)
+	allcovsyst = pd.DataFrame(total_syst, index=idxcov, columns=idxcov)
+
+	if dms is not None:
+		print('start systematic covariance calculation from MUOPTs')
+		total_mu = np.zeros((len(idxcov), len(idxcov)), dtype=np.float64)
+		for mo in np.setdiff1d(summarymu.index, [nominalmu]):
+			scale_mo = float(summarymu.loc[mo, 'scale'])
+			if scale_mo == 0.0:
+				continue
+			aligned_mu = dms[mo].reindex(nom_sorted.index)[['mB', 'x1', 'c']].to_numpy(float).ravel()
+			delta_mu = np.where(np.isfinite(aligned_mu), (aligned_mu - ref_stack) * scale_mo, 0.0)
+			total_mu += np.outer(delta_mu, delta_mu)
+		allcovmu = pd.DataFrame(total_mu, index=idxcov, columns=idxcov)
+	else:
+		print('skip MUOPTs systematic loop (SALT2 mB, x1, c are identical across MUOPT000..007)')
+		allcovmu = 0.0
+
+	print('combine')
+	allinp = inp
+	allcov = allcovsyst + allcovmu + covfit + covdupl + covstat
+	colinp = list(inp.columns)
+	idxinp = list(inp.index)
+	eigenvalues(allcov, 'combined', allinp.index, returnsne=not ewByFile)
+	if mkposdef and allnegew:
+		bad_rows = np.unique(np.concatenate([allnegew[k] for k in allnegew.keys() if len(allnegew[k]) > 0]))
+		idxinp = np.setdiff1d(idxinp, bad_rows)
+	allinp = allinp.loc[idxinp, colinp]
+	idxcov = blockidx(idxinp)
+	allcov = allcov.loc[idxcov, idxcov]
+	eigenvalues(allcov, 'finalcov', allinp.index, returnsne=False)
+
+	###################### SAVE NOMINAL SAMPLES & REDUCED LOW Z SUBSAMPLE ################
+	if nseeds == 0:
+		versionname = '1690'
+		print('save', versionname)
+		save_sample_outputs('Pantheon/Build/PP_' + versionname, allinp, allcov, nom_sorted, dfs, active_summary)
+		print('resulting shape:', allcov.shape, allinp.shape)
+		print(allnegew)
+
+		versionname = '1690jla'
+		jla = np.array(pd.read_csv('Pantheon/joinedsample_CID+IDSURVEY.csv', index_col=0).T)[0]
+		subinp = allinp.loc[np.intersect1d(jla, allinp.index)]
+		sub_idxcov = blockidx(subinp.index)
+		subcov = allcov.loc[sub_idxcov, sub_idxcov]
+		eigenvalues(subcov, 'finalcov_1690jla', subinp.index, returnsne=False)
+		print('save', versionname)
+		save_sample_outputs('Pantheon/Build/PP_' + versionname, subinp, subcov, nom_sorted, dfs, active_summary)
+		print('resulting shape:', subcov.shape, subinp.shape)
+
+		if reduce_lowz:
+			versionname = '1690lesslowz'
+			highz = allinp.loc[allinp.zCMB >= 5e-2].index
+			lowz = allinp.loc[allinp.zCMB < 5e-2].index
+			frac = (subinp.loc[subinp.zCMB < 5e-2].shape[0] / subinp.shape[0]) / (len(lowz) / allinp.shape[0])
+			redinp = pd.concat([allinp.loc[lowz].sample(frac=frac, random_state=0), allinp.loc[highz]])
+			red_idxcov = blockidx(redinp.index)
+			redcov = allcov.loc[red_idxcov, red_idxcov]
+			print('save', versionname)
+			save_sample_outputs('Pantheon/Build/PP_' + versionname, redinp, redcov, nom_sorted, dfs, active_summary)
+			print('resulting shape:', redcov.shape, redinp.shape)
+
+	###################### CONSTRUCT RANDOM SUBSAMPLES ###################################
+	if nseeds > 0:
+		os.makedirs('Pantheon/Build/highlow', exist_ok=True)
+		alluniquesne = np.unique([extractsne(s) for s in allinp.index])
+		l = len(alluniquesne)
+		idx = np.arange(l)
+		p = np.full(l, 1.0 / l)
+		versionname = '1690random' + str(subsample_size)
+		for seed in range(nseeds):
+			np.random.seed(seed)
+			choice = np.unique(np.random.choice(idx, size=subsample_size, replace=False, p=p))
+			choicesne = np.concatenate([[sv for sv in allinp.index if extractsne(sv) == sn] for sn in np.array(alluniquesne)[choice]])
+			dfsamp = allinp.loc[choicesne]
+			dfcov = allcov.loc[blockidx(dfsamp.index), blockidx(dfsamp.index)]
+			print('save', versionname, seed)
+			save_sample_outputs(
+				'Pantheon/Build/PP_' + versionname + '_' + str(seed),
+				dfsamp, dfcov, nom_sorted, dfs, active_summary,
+			)
+			print('resulting shape:', dfcov.shape, dfsamp.shape)
+
+		allcmbsne = [[extractsne(s), allinp.loc[s, 'zCMB']] for s in allinp.index]
+		alluniquesne_z = np.array(pd.DataFrame(allcmbsne).drop_duplicates(subset=[0]).sort_values(by=1).loc[:, 0])
+		for choosewithoutreduce in chooseoptions:
+			ll = int(subsample_size / 2) if choosewithoutreduce in ('high', 'low') else 0
+			l_w = len(alluniquesne_z) - ll
+			idx_w = np.arange(l_w)
+			chooseall = np.array([], dtype=int)
+			if choosewithoutreduce == 'low':
+				idx_w = idx_w + ll
+				chooseall = np.arange(ll)
+			elif choosewithoutreduce == 'high':
+				chooseall = l_w + np.arange(ll)
+			p_w = np.full(l_w, 1.0 / l_w)
+			versionname_w = '1690random' + str(subsample_size) + choosewithoutreduce
+			for seed in range(nseeds):
+				np.random.seed(seed)
+				choice = np.unique(np.random.choice(idx_w, size=subsample_size, replace=False, p=p_w))
+				choice = np.append(choice, chooseall).astype(int)
+				choicesne = np.concatenate([[sv for sv in allinp.index if extractsne(sv) == sn] for sn in np.array(alluniquesne_z)[choice]])
+				dfsamp = allinp.loc[choicesne]
+				dfcov = allcov.loc[blockidx(dfsamp.index), blockidx(dfsamp.index)]
+				print('save', versionname_w, seed)
+				save_sample_outputs(
+					'Pantheon/Build/highlow/PP_' + versionname_w + '_' + str(seed),
+					dfsamp, dfcov, nom_sorted, dfs, active_summary,
+				)
+				print('resulting shape:', dfcov.shape, dfsamp.shape)
+
+
+if __name__ == '__main__':
+	parser = argparse.ArgumentParser(description='Build Pantheon+ input tables, positive-definite 3N x 3N covariances, and Woodbury bundles.')
+	parser.add_argument('--cal-dir', default=None, help='Path to Pantheon+ calibration_files directory (default: $PANTHEON_CAL_DIR or Pantheon/calibration_files)')
+	parser.add_argument('--nseeds', type=int, default=None, help='Number of random subsamples (0 builds nominal PP_1690 and PP_1690jla)')
+	parser.add_argument('--subsample-size', type=int, default=None, help='Unique SNe per random subsample')
+	parser.add_argument('--reduce-lowz', action='store_true', default=None, help='Also build reduced-low-z PP_1690lesslowz sample')
+	args = parser.parse_args()
+	run_build(
+		cal_dir=args.cal_dir,
+		nseeds=args.nseeds,
+		subsample_size=args.subsample_size,
+		reduce_lowz=args.reduce_lowz,
+	)

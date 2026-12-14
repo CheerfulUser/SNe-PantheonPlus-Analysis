@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+Pantheon/Build/*COVd.txt
+Pantheon/Build/*.npy
+Pantheon/Build/*.npz
+!Pantheon/Build/PP_1690_bundle.npz
+!Pantheon/Build/PP_1690jla_bundle.npz
+Pantheon/Build/*_tripp_ext_*.txt
+Pantheon/Build/*_tripp1d_*.txt
+Pantheon/Build/profile_*.txt
+Pantheon/Build/*marg_*.txt
+Pantheon/calibration_files/
+outputpipe/
